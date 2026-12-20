@@ -1,0 +1,45 @@
+name: CI
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+  workflow_dispatch:
+
+jobs:
+  build-and-test:
+    name: ${{ matrix.build_type }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        build_type: [Debug, TSan, Release]
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Configure CMake (${{ matrix.build_type }})
+        run: cmake -S . -B build_${{ matrix.build_type }} -DCMAKE_BUILD_TYPE=${{ matrix.build_type }}
+
+      - name: Build (${{ matrix.build_type }})
+        run: cmake --build build_${{ matrix.build_type }} -j
+
+      - name: Run CTest unit & concurrency suite
+        run: |
+          if [ "${{ matrix.build_type }}" = "TSan" ]; then
+            setarch "$(uname -m)" -R ctest --test-dir build_${{ matrix.build_type }} --output-on-failure
+          else
+            ctest --test-dir build_${{ matrix.build_type }} --output-on-failure
+          fi
+
+      - name: Run E2E network & crash-recovery tests
+        run: |
+          if [ "${{ matrix.build_type }}" = "TSan" ]; then
+            setarch "$(uname -m)" -R python3 scripts/test_stage2_e2e.py ./build_${{ matrix.build_type }}/lightning_server
+            setarch "$(uname -m)" -R python3 scripts/test_stage3_crash.py ./build_${{ matrix.build_type }}/lightning_server
+          else
+            python3 scripts/test_stage2_e2e.py ./build_${{ matrix.build_type }}/lightning_server
+            python3 scripts/test_stage3_crash.py ./build_${{ matrix.build_type }}/lightning_server
+          fi

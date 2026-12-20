@@ -1,0 +1,8 @@
+build/
+build_*/
+*.o
+*.a
+*.so
+*.dSYM/
+*.log
+*.wal
