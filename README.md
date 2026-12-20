@@ -261,7 +261,7 @@
 | **数据结构与内存池** | [`test_kv_store.cpp`](tests/test_kv_store.cpp)（LRU + 版本化 TTL）、[`test_zset.cpp`](tests/test_zset.cpp)（50,000 次 `std::set` 随机对拍）、[`test_object_pool.cpp`](tests/test_object_pool.cpp)（节点复用与扩容地址不变） | Debug / TSan / Release | 通过 |
 | **协议与非阻塞网络层** | [`test_stage2a.cpp`](tests/test_stage2a.cpp)、[`test_stage2b.cpp`](tests/test_stage2b.cpp)、[`test_dispatcher.cpp`](tests/test_dispatcher.cpp) + [`test_stage2_e2e.py`](scripts/test_stage2_e2e.py)（逐字节拆包、二进制安全、200 Pipeline、2MB 慢写 `EPOLLOUT`、异常断连防护） | Debug / TSan / Release | 通过 |
 | **多线程并发安全** | [`test_sharded_store.cpp`](tests/test_sharded_store.cpp)（64S & 1S 并发压测）、[`test_multi_reactor.cpp`](tests/test_multi_reactor.cpp)（4W×8C 并发读写 + 2480 条并发 WAL 恢复） | **TSan (`-fsanitize=thread`)** | 零竞争 |
-| **崩溃恢复与内存安全** | [`test_wal.cpp`](tests/test_wal.cpp)（CRC32 校验与坏尾截断）+ [`test_stage3_crash.py`](scripts/test_stage3_crash.py)（真实 `kill -9` + 13B 坏尾 + 二次重启 `SIGINT` 优雅退出） | **ASan / UBSan / LSan** | 零泄漏 |
+| **崩溃恢复与内存安全** | [`test_wal.cpp`](tests/test_wal.cpp)（CRC32 校验、坏尾截断、8 线程热 Key/热榜并发写定序一致与反序多键 `DEL` 压测）+ [`test_stage3_crash.py`](scripts/test_stage3_crash.py)（真实 `kill -9` + 13B 坏尾 + 二次重启 `SIGINT` 优雅退出） | **ASan / UBSan / LSan / TSan** | 零泄漏 |
 
 ---
 
@@ -271,6 +271,7 @@
 - **单热 Key 下 `std::shared_mutex` 的实测边界**：64 榜并发下 `16W` 获得 **`5.62x`** 加速，但 32 客户端集中打**同一张热榜**时，全部请求哈希至同一 `ZSetShard`，单次跳表查询临界区仅 ~1 us，4~8 核对 `std::shared_mutex` 读者计数器的缓存行争抢叠加 10% 独占写锁阻塞，导致锁同步开销超过查询本身，吞吐跌至单线程的 `50% ~ 53%`。
 - **真实 `ext4` 磁盘 `fdatasync` 的物理权衡**：WAL 落盘于真实磁盘 `ext4 (/dev/sdd)` 时，单次 `fdatasync` 约 `3.37 ms`；单客户端 `288 QPS (CPU 0.2%)`、8 客户端仍为 `290 QPS (P50 = 27.1 ms ≈ 8 × 3.37 ms, CPU 3.4%)`，说明强刷盘下瓶颈完全在物理磁盘串行 I/O，而 `sync=none` 写入 Page Cache 在 `P=16` 下可达 `132k QPS`。
 - **并发与生命周期关键不变量**：
+  - **WAL 与内存定序一致性**：写命令通过 `ShardedStore::with_kv_shard` / `with_zset_shard_write` 按 **`分片锁 → wal_mtx_`** 严格单向锁序将落盘与内存修改收束在同一把分片锁内，杜绝多线程并发修改同一 Key 时日志顺序与内存顺序错位；多键 `DEL` 拆分为逐键单分片锁落盘，避免跨分片 AB-BA 死锁；
   - `WorkerLoop::handle_wakeup()` 严格**先排空 `eventfd` 再 `swap(pending_fds_)`**，反序会在主线程投递窗口引发丢失唤醒（Lost Wakeup）；
   - `ShardedStore` 的 `const` 查询方法显式绑定 `const ZSetShard&`（`unique_ptr` 的浅层 `const` 不约束所指对象），避免在 `shared_lock` 下误触 `unordered_map::operator[]` 产生写数据竞争；
   - `ReactorServer` 成员严格按 `wal_ → dispatcher_ → workers_ → worker_threads_` 顺序声明，退出时先调用 `stop()` 唤醒全部 Worker 再逐个 `join()`，确保成员逆序析构无悬空引用、不触发 `std::terminate`。
@@ -415,4 +416,4 @@ lightning_kv/
 
 ---
 
-*Last verified: 2026-12-19 — 9/9 CTest + Stage 2/3 E2E passed across Debug (ASan/UBSan/LSan), TSan, and Release (`-O3`).*
+*Last verified: 2026-12-20 — 9/9 CTest + Stage 2/3 E2E passed across Debug (ASan/UBSan/LSan), TSan, and Release (`-O3`).*

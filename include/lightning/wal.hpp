@@ -34,10 +34,11 @@ public:
     // 打开或创建 WAL 文件，并将文件偏移定位到末尾
     bool open();
 
-    // 追加一条带帧头 [crc32(4B)][len(4B)][payload] 的二进制安全记录
+    // 追加一条二进制安全记录，按 [crc32(4B)][len(4B)][payload] 帧格式落盘
+    // payload 格式：任意字节序列（长度上限 kMaxRecordLen），由上层自行决定编码（本项目为 RESP2 命令）
     bool append(std::string_view payload);
 
-    // 从头逐帧读取并校验 CRC32，对每条完好记录回调 on_record；
+    // 从头逐帧读取并校验 CRC32，对每条完好记录调用 on_record(payload_view)（视图仅在单次回调内有效）；
     // 若尾部存在半截/损坏记录则自动 ftruncate 截断至最后一条完好记录处，并将文件偏移定位到干净末尾
     ReplayResult replay(const std::function<void(std::string_view)>& on_record);
 

@@ -94,6 +94,7 @@ ReplayResult CommandDispatcher::recover_from_wal() {
 }
 
 // 将写命令编码为标准 RESP2 数组，加锁串行追加写入 WAL（未启用 WAL 或回放期间直接跳过）
+// args 格式：待落盘的完整写命令参数数组，例如 {"SET", key, val, "PXAT", abs_ms}、{"DEL", key}
 bool CommandDispatcher::log_wal(const std::vector<std::string_view>& args) {
     if(wal_ == nullptr || replaying_)return true;
     Buffer buf;
@@ -112,6 +113,7 @@ std::size_t CommandDispatcher::purge_expired() {
 }
 
 // 命令总入口：按大写命令名路由至对应的 KV / ZSet 处理函数，未知命令返回 RESP2 错误
+// args 格式：args[0] 为命令名（大小写不敏感），args[1..] 为该命令的参数列表
 void CommandDispatcher::dispatch(const std::vector<std::string_view>& args, Buffer& out) {
     if(args.empty())return;
     std::string cmd = to_upper(args[0]);
@@ -169,7 +171,8 @@ void CommandDispatcher::dispatch(const std::vector<std::string_view>& args, Buff
     }
 }
 
-// 处理 PING [msg]：无参数回复 +PONG，带参数原样回显
+// 处理心跳探测：无参数回复 +PONG，带参数原样回显
+// args 格式：["PING"] 或 ["PING", msg]
 void CommandDispatcher::handle_ping(const std::vector<std::string_view>& args, Buffer& out) {
     if(args.size() == 1)
     {
@@ -185,9 +188,8 @@ void CommandDispatcher::handle_ping(const std::vector<std::string_view>& args, B
     }
 }
 
-// 处理 SET key val [PX ms | PXAT abs_ms]：
-// 写操作严格先落 WAL 再更新内存；相对 PX 统一换算为绝对时间戳 PXAT 落盘，
-// 若 PXAT 已到期则直接删除键以防崩溃回放时旧值复活
+// 写入或覆盖普通键值：写操作先落 WAL 再更新内存；相对 PX 统一换算为绝对时间 PXAT 落盘，已到期则删键防复活
+// args 格式：["SET", key, val] | ["SET", key, val, "PX", ttl_ms] | ["SET", key, val, "PXAT", abs_unix_ms]
 void CommandDispatcher::handle_set(const std::vector<std::string_view>& args, Buffer& out) {
     if(args.size()!=3 && args.size()!=5)
     {
@@ -195,7 +197,6 @@ void CommandDispatcher::handle_set(const std::vector<std::string_view>& args, Bu
         return;
     }
     std::optional<std::uint64_t> ttl = std::nullopt;
-    auto now_time = now_unix_ms();
     if(args.size()==5)
     {
         if(to_upper(args[3])!="PX" && to_upper(args[3])!="PXAT")
@@ -203,7 +204,7 @@ void CommandDispatcher::handle_set(const std::vector<std::string_view>& args, Bu
             encode_error(out, "ERR syntax error");
             return;
         }
-        if(to_upper(args[3])=="PXAT")
+        if(to_upper(args[3])=="PXAT")//绝对时间
         {
             std::uint64_t abs_ms = 0;
             if(!parse_pos_u64(args[4],abs_ms))
@@ -211,29 +212,35 @@ void CommandDispatcher::handle_set(const std::vector<std::string_view>& args, Bu
                 encode_error(out, "ERR invalid expire time");
                 return;
             }
-            std::string abs_str = std::to_string(abs_ms);
-            if(abs_ms <= now_time)
-            {
-                if(!log_wal({"SET", args[1], args[2], "PXAT", abs_str}))
+            bool ok = store_.with_kv_shard(args[1],[&](KvStore& kv)
                 {
-                    encode_error(out, "ERR WAL write failed");
-                    return;
-                }
-                store_.kv_del(std::string(args[1]));
-                encode_simple_string(out, "OK");
+                    auto now_time = now_unix_ms();
+                    std::string abs_str = std::to_string(abs_ms);
+                    if(!log_wal({"SET", args[1], args[2], "PXAT", abs_str}))return false;
+                    if(abs_ms <= now_time)//已过期
+                    {
+                        kv.del(std::string(args[1]));
+                    }
+                    else//未过期
+                    {
+                        ttl = abs_ms - now_time;
+                        kv.set(std::string(args[1]),std::string(args[2]),ttl);
+                    }
+                    return true;
+                });
+            if(!ok)
+            {
+                encode_error(out, "ERR WAL write failed");
                 return;
             }
             else
             {
-                ttl = abs_ms - now_time;
-                if(!log_wal({"SET", args[1], args[2], "PXAT", abs_str}))
-                {
-                    encode_error(out, "ERR WAL write failed");
-                    return;
-                }
+                encode_simple_string(out, "OK");
+                return;
             }
+            
         }
-        else
+        else//相对时间
         {
             std::uint64_t ttl_ms = 0;
             if(!parse_pos_u64(args[4],ttl_ms))
@@ -242,31 +249,50 @@ void CommandDispatcher::handle_set(const std::vector<std::string_view>& args, Bu
                 return;
             }
             ttl = ttl_ms;
-            
-            std::uint64_t abs_ms = 0;
-            abs_ms = now_time + ttl_ms;
-            std::string abs_str = std::to_string(abs_ms);
-            if(!log_wal({"SET", args[1], args[2], "PXAT", abs_str}))
+            bool ok = store_.with_kv_shard(args[1],[&](KvStore& kv)
+                {
+                    std::uint64_t abs_ms = now_unix_ms() + ttl_ms;
+                    std::string abs_str = std::to_string(abs_ms);
+                    if(!log_wal({"SET", args[1], args[2], "PXAT", abs_str}))return false;
+                    kv.set(std::string(args[1]),std::string(args[2]),ttl);
+                    return true;
+                });
+            if(!ok)
             {
                 encode_error(out, "ERR WAL write failed");
                 return;
             }
+            else
+            {
+                encode_simple_string(out, "OK");
+                return;
+            }
+            
         }
     }
-    else
+    else//未设过期时间
     {
-        if(!log_wal(args))
+        bool ok = store_.with_kv_shard(args[1],[&](KvStore& kv)
+            {
+                if(!log_wal(args))return false;
+                kv.set(std::string(args[1]),std::string(args[2]),ttl);
+                return true;
+            });
+        if(!ok)
         {
             encode_error(out, "ERR WAL write failed");
             return;
         }
+        else 
+        {
+            encode_simple_string(out, "OK");
+            return;
+        }
     }
-    
-    store_.kv_set(std::string(args[1]),std::string(args[2]),ttl);
-    encode_simple_string(out, "OK");
 }
 
-// 处理 GET key：命中返回批量字符串，不存在或已过期返回 Null
+// 查询普通键值：命中返回批量字符串，不存在或已过期返回 Null
+// args 格式：["GET", key]
 void CommandDispatcher::handle_get(const std::vector<std::string_view>& args, Buffer& out) {
     if(args.size()!=2)
     {
@@ -284,28 +310,35 @@ void CommandDispatcher::handle_get(const std::vector<std::string_view>& args, Bu
     }
 }
 
-// 处理 DEL key [key2 ...]：先写 WAL 再逐键删除，返回实际删除成功的键个数
+// 逐键删除普通键：每个 key 在各自的分片锁内先写单键 WAL 再删内存，返回实际删除成功的键个数
+// args 格式：["DEL", key1, key2, ...]（至少包含 1 个 key）
 void CommandDispatcher::handle_del(const std::vector<std::string_view>& args, Buffer& out) {
     if(args.size()<2)
     {
         encode_error(out, "ERR wrong number of arguments for 'DEL'");
         return;
     }
-    if(!log_wal(args))
-    {
-        encode_error(out, "ERR WAL write failed");
-        return;
-    }
     std::int64_t removed = 0;
     for(std::size_t i=1;i<args.size();i++)
     {
-        auto val = store_.kv_del(std::string(args[i]));
-        if(val != std::nullopt)removed++;
+        bool ok = store_.with_kv_shard(args[i],[&](KvStore& kv)
+            {
+                if(!log_wal({"DEL",args[i]}))return false;
+                auto val = kv.del(std::string(args[i]));
+                if(val != std::nullopt)removed++;
+                return true;
+            });
+        if(!ok)
+        {
+            encode_error(out, "ERR WAL write failed");
+            return;
+        }
     }
     encode_integer(out, removed);
 }
 
-// 处理 EXPIRE（秒）与 PEXPIRE（毫秒）：换算为绝对时间戳 PEXPIREAT 写入 WAL 后再更新内存 TTL
+// 设置相对过期时间：换算为绝对时间戳 PEXPIREAT 写入 WAL 后再更新内存 TTL
+// args 格式：is_ms=false 时为 ["EXPIRE", key, seconds]；is_ms=true 时为 ["PEXPIRE", key, milliseconds]
 void CommandDispatcher::handle_expire(const std::vector<std::string_view>& args, Buffer& out, bool is_ms) {
     if(args.size()!=3)
     {
@@ -319,18 +352,25 @@ void CommandDispatcher::handle_expire(const std::vector<std::string_view>& args,
         return;
     }
     if(!is_ms)ttl *= 1000;
-    std::uint64_t abs_ms = now_unix_ms() + ttl;
-    std::string abs_str = std::to_string(abs_ms);
-    if(!log_wal({"PEXPIREAT",args[1],abs_str}))
+    bool is_expired = false;
+    bool ok = store_.with_kv_shard(args[1],[&](KvStore& kv)
+        {
+            std::uint64_t abs_ms = now_unix_ms() + ttl;
+            std::string abs_str = std::to_string(abs_ms);
+            if(!log_wal({"PEXPIREAT",args[1],abs_str}))return false;
+            is_expired = kv.expire(std::string(args[1]),ttl);
+            return true;
+        });
+    if(!ok)
     {
         encode_error(out, "ERR WAL write failed");
         return;
     }
-    bool ok = store_.kv_expire(std::string(args[1]),ttl);
-    encode_integer(out,ok?1:0);
+    encode_integer(out,is_expired?1:0);
 }
 
-// 处理 PEXPIREAT key abs_ms：先记 WAL；若绝对时间已到期则主动删键防止旧永久值复活，否则设置剩余 TTL
+// 按绝对 Unix 毫秒时间戳设置过期时间：已到期则主动删键防止旧永久值复活，否则设置剩余 TTL
+// args 格式：["PEXPIREAT", key, abs_unix_ms]
 void CommandDispatcher::handle_pexpireat(const std::vector<std::string_view>& args, Buffer& out) {
     if(args.size()!=3)
     {
@@ -343,25 +383,31 @@ void CommandDispatcher::handle_pexpireat(const std::vector<std::string_view>& ar
         encode_error(out, "ERR invalid expire time");
         return;
     }
-    std::uint64_t now_time = now_unix_ms();
-    if(!log_wal(args))
+    bool done = false;
+    bool ok = store_.with_kv_shard(args[1],[&](KvStore& kv)
+        {
+            if(!log_wal(args))return false;
+            std::uint64_t now_time = now_unix_ms();
+            if(abs_ms <= now_time)
+            {
+                done = kv.del(std::string(args[1])) != std::nullopt ? true : false;
+            }
+            else
+            {
+                done = kv.expire(std::string(args[1]),abs_ms - now_time);
+            }
+            return true;
+        });
+    if(!ok)
     {
         encode_error(out, "ERR WAL write failed");
         return;
     }
-    bool ok = false;
-    if(abs_ms <= now_time)
-    {
-        ok = store_.kv_del(std::string(args[1])) != std::nullopt ? true : false;
-    }
-    else
-    {
-        ok = store_.kv_expire(std::string(args[1]),abs_ms - now_time);
-    }
-    encode_integer(out,ok?1:0);
+    encode_integer(out,done?1:0);
 }
 
-// 处理 ZADD key score member：校验分值并先落 WAL，新增成员返回 :1，更新分值返回 :0
+// 向排行榜新增或更新成员分数：校验分值并先落 WAL，新增返回 :1，更新返回 :0
+// args 格式：["ZADD", key, score, member]（score 为有限浮点数）
 void CommandDispatcher::handle_zadd(const std::vector<std::string_view>& args, Buffer& out) {
     if(args.size()!=4)
     {
@@ -374,32 +420,55 @@ void CommandDispatcher::handle_zadd(const std::vector<std::string_view>& args, B
         encode_error(out, "ERR value is not a valid float");
         return;
     }
-    if(!log_wal(args))
+    bool is_added = false;
+    bool ok = store_.with_zset_shard_write(args[1],[&](std::unordered_map<std::string, ZSet>& zset)
+        {
+            if(!log_wal(args))return false;
+            is_added = zset[std::string(args[1])].add(std::string(args[3]),score);
+            return true;
+        });
+    if(!ok)
     {
         encode_error(out, "ERR WAL write failed");
         return;
     }
-    bool ok = store_.zset_add(std::string(args[1]),std::string(args[3]),score);
-    encode_integer(out,ok?1:0);
+    encode_integer(out,is_added?1:0);
 }
 
-// 处理 ZREM key member：先落 WAL 再从排行榜删除成员，成功返回 :1，不存在返回 :0
+// 从排行榜删除成员：先落 WAL 再删除，成功返回 :1，不存在返回 :0
+// args 格式：["ZREM", key, member]
 void CommandDispatcher::handle_zrem(const std::vector<std::string_view>& args, Buffer& out) {
     if(args.size()!=3)
     {
         encode_error(out, "ERR wrong number of arguments for 'ZREM'");
         return;
     }
-    if(!log_wal(args))
+    bool is_remed = false;
+    bool ok = store_.with_zset_shard_write(args[1],[&](std::unordered_map<std::string, ZSet>& zset)
+        {
+            if(!log_wal(args))return false;
+            auto it = zset.find(std::string(args[1]));
+            if(it == zset.end())is_remed = false;
+            else
+            {
+                is_remed = it->second.remove(std::string(args[2]));
+                if(is_remed && it->second.size() == 0)
+                {
+                    zset.erase(it);
+                }
+            }
+            return true;
+        });
+    if(!ok)
     {
         encode_error(out, "ERR WAL write failed");
         return;
     }
-    bool ok = store_.zset_remove(std::string(args[1]),std::string(args[2]));
-    encode_integer(out,ok?1:0);
+    encode_integer(out,is_remed?1:0);
 }
 
-// 处理 ZSCORE key member：查询成员分数，不存在返回 Null
+// 查询成员当前分数：不存在返回 Null
+// args 格式：["ZSCORE", key, member]
 void CommandDispatcher::handle_zscore(const std::vector<std::string_view>& args, Buffer& out) {
     if(args.size()!=3)
     {
@@ -415,7 +484,8 @@ void CommandDispatcher::handle_zscore(const std::vector<std::string_view>& args,
     encode_bulk_string(out, format_double(*score));
 }
 
-// 处理 ZRANK key member：查询成员 0-based 升序排名，不存在返回 Null
+// 查询成员 0-based 升序排名：不存在返回 Null
+// args 格式：["ZRANK", key, member]
 void CommandDispatcher::handle_zrank(const std::vector<std::string_view>& args, Buffer& out) {
     if(args.size()!=3)
     {
@@ -431,8 +501,8 @@ void CommandDispatcher::handle_zrank(const std::vector<std::string_view>& args, 
     encode_integer(out, static_cast<std::int64_t>(*rank));
 }
 
-// 处理 ZRANGE key start stop [WITHSCORES]：
-// 解析区间下标与可选 WITHSCORES 参数，从分片存储拉取区间结果并编码为 RESP2 数组
+// 按闭区间 [start, stop] 查询排行榜成员并编码为 RESP2 数组（支持负数下标）
+// args 格式：["ZRANGE", key, start, stop] 或 ["ZRANGE", key, start, stop, "WITHSCORES"]
 void CommandDispatcher::handle_zrange(const std::vector<std::string_view>& args, Buffer& out) {
     if(args.size()!=4 && args.size()!=5)
     {

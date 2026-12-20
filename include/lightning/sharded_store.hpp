@@ -19,6 +19,25 @@ namespace lightning {
 
 class ShardedStore {
 public:
+    // 在 key 对应 KvShard 的独占锁内执行回调 f，并将返回值原样透传
+    // 用法：f 的签名为 R(KvStore& kv)；回调内直接操作 kv，切勿反调 ShardedStore 公开方法以防自死锁
+    template <typename F>
+    auto with_kv_shard(std::string_view key,F&& f)
+    {
+        auto idx = shard_index(key);
+        std::lock_guard<std::mutex>lock(kv_shards_[idx]->mtx);
+        return std::forward<F>(f)(kv_shards_[idx]->store);
+    }
+
+    // 在排行榜 key 对应 ZSetShard 的独占写锁内执行回调 f，并将返回值原样透传
+    // 用法：f 的签名为 R(std::unordered_map<std::string, ZSet>& zsets)；回调内直接操作 zsets
+    template <typename F>
+    auto with_zset_shard_write(std::string_view key,F&& f)
+    {
+        auto idx = shard_index(key);
+        std::lock_guard<std::shared_mutex>ck(zset_shards_[idx]->mtx);
+        return std::forward<F>(f)(zset_shards_[idx]->zsets);
+    }
     // 构造可配置分片数的线程安全存储引擎（num_shards 默认 64、最小为 1；total_kv_capacity 均分给各 KvShard）
     explicit ShardedStore(std::size_t total_kv_capacity = 100000, std::size_t num_shards = 64);
     ~ShardedStore() = default;
@@ -28,9 +47,13 @@ public:
 
     // ---------- 线程安全 KV 接口（按 key 路由至对应 KvShard，独占锁保护） ----------
 
+    // 写入或覆盖键值（ttl_ms 为相对毫秒过期时间，std::nullopt 表示永久有效）
     void kv_set(std::string key, std::string val, std::optional<std::uint64_t> ttl_ms = std::nullopt);
+    // 查询键值并刷新 LRU（不存在或已过期返回 std::nullopt）
     std::optional<std::string> kv_get(const std::string& key);
+    // 删除指定键并返回旧值（不存在或已过期返回 std::nullopt）
     std::optional<std::string> kv_del(const std::string& key);
+    // 为已存在键设置相对毫秒 TTL（成功返回 true，键不存在或已过期返回 false）
     bool kv_expire(const std::string& key, std::uint64_t ttl_ms);
 
     // 逐片独立加锁清理所有 KvShard 中的过期键，返回总清理条数

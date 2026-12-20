@@ -7,11 +7,13 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
 #include <iostream>
+#include <random>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -339,6 +341,115 @@ void test_dispatcher_wal_recovery() {
     std::cout << "Dispatcher + WAL recovery integration tests passed!\n";
 }
 
+// 验证多线程高冲突写同一热 Key / 热榜时，WAL 落盘顺序与分片内存修改顺序严格一致（重启回放零偏差），
+// 并验证跨分片反序多键 DEL 不会触发 AB-BA 死锁
+void test_concurrent_wal_memory_ordering() {
+    const std::string path = "/tmp/lightning_test_wal_concurrent_order.wal";
+    constexpr int kRounds = 3;
+    constexpr int kThreads = 8;
+    constexpr int kOpsPerThread = 300;
+    constexpr int kHotKeys = 4;
+
+    for (int round = 0; round < kRounds; ++round) {
+        ::unlink(path.c_str());
+
+        std::vector<std::string> mem_kv_snapshot(kHotKeys);
+        std::string mem_zset_snapshot;
+
+        // 1. 8 线程同时向仅 4 个热 KV 键与 1 张热榜疯狂并发写，结束后抓取停机前内存快照
+        {
+            Wal wal(path, SyncMode::kNone);
+            CHECK(wal.open());
+            CommandDispatcher d(1000, &wal, 16);
+
+            std::atomic<int> ready{0};
+            std::atomic<bool> go{false};
+            std::vector<std::thread> workers;
+            workers.reserve(kThreads);
+
+            for (int tid = 0; tid < kThreads; ++tid) {
+                workers.emplace_back([&, tid]() {
+                    std::mt19937 rng(static_cast<std::uint32_t>(1000 + round * 100 + tid));
+                    ready.fetch_add(1, std::memory_order_release);
+                    while (!go.load(std::memory_order_acquire)) {
+                        std::this_thread::yield();
+                    }
+
+                    for (int op = 0; op < kOpsPerThread; ++op) {
+                        const int k = static_cast<int>(rng() % kHotKeys);
+                        const std::string key = "hot_k" + std::to_string(k);
+                        const std::string val =
+                            "r" + std::to_string(round) + "_t" + std::to_string(tid) + "_" + std::to_string(op);
+                        const int action = static_cast<int>(rng() % 10);
+
+                        if (action < 4) {
+                            CHECK(exec_wire(d, "SET " + key + " " + val + "\r\n") == "+OK\r\n");
+                        } else if (action == 4) {
+                            CHECK(exec_wire(d, "SET " + key + " " + val + " PX 60000\r\n") == "+OK\r\n");
+                        } else if (action == 5) {
+                            std::string resp = exec_wire(d, "PEXPIRE " + key + " 60000\r\n");
+                            CHECK(resp == ":0\r\n" || resp == ":1\r\n");
+                        } else if (action == 6) {
+                            // 偶/奇线程以完全相反的键顺序执行跨分片多键 DEL，验证无 AB-BA 死锁
+                            std::string cmd = (tid % 2 == 0)
+                                                  ? "DEL hot_k0 hot_k1 hot_k2 hot_k3\r\n"
+                                                  : "DEL hot_k3 hot_k2 hot_k1 hot_k0\r\n";
+                            std::string resp = exec_wire(d, cmd);
+                            CHECK(!resp.empty() && resp[0] == ':');
+                        } else if (action < 9) {
+                            const int score = tid * 10000 + op;
+                            const std::string member = "m" + std::to_string(k);
+                            std::string resp = exec_wire(
+                                d, "ZADD hot_board " + std::to_string(score) + " " + member + "\r\n");
+                            CHECK(resp == ":0\r\n" || resp == ":1\r\n");
+                        } else {
+                            const std::string member = "m" + std::to_string(k);
+                            std::string resp = exec_wire(d, "ZREM hot_board " + member + "\r\n");
+                            CHECK(resp == ":0\r\n" || resp == ":1\r\n");
+                        }
+                    }
+                });
+            }
+
+            while (ready.load(std::memory_order_acquire) < kThreads) {
+                std::this_thread::yield();
+            }
+            go.store(true, std::memory_order_release);
+            for (auto& th : workers) {
+                th.join();
+            }
+
+            for (int k = 0; k < kHotKeys; ++k) {
+                mem_kv_snapshot[static_cast<std::size_t>(k)] =
+                    exec_wire(d, "GET hot_k" + std::to_string(k) + "\r\n");
+            }
+            mem_zset_snapshot = exec_wire(d, "ZRANGE hot_board 0 -1 WITHSCORES\r\n");
+        }
+
+        // 2. 重启从 WAL 全量回放，断言每个热 Key 与热榜状态和停机前内存快照 100% 逐字节一致
+        {
+            Wal wal(path, SyncMode::kNone);
+            CHECK(wal.open());
+            CommandDispatcher d(1000, &wal, 16);
+
+            auto rep = d.recover_from_wal();
+            CHECK(rep.ok);
+            CHECK(rep.truncated_bytes == 0);
+            CHECK(rep.records >= static_cast<std::size_t>(kThreads * kOpsPerThread));
+
+            for (int k = 0; k < kHotKeys; ++k) {
+                std::string got = exec_wire(d, "GET hot_k" + std::to_string(k) + "\r\n");
+                CHECK(got == mem_kv_snapshot[static_cast<std::size_t>(k)]);
+            }
+            std::string zgot = exec_wire(d, "ZRANGE hot_board 0 -1 WITHSCORES\r\n");
+            CHECK(zgot == mem_zset_snapshot);
+        }
+    }
+
+    ::unlink(path.c_str());
+    std::cout << "Concurrent WAL-memory ordering consistency tests passed!\n";
+}
+
 } // namespace
 
 int main() {
@@ -346,6 +457,7 @@ int main() {
     test_basic_append_and_replay();
     test_truncated_and_corrupted_tail();
     test_dispatcher_wal_recovery();
+    test_concurrent_wal_memory_ordering();
     std::cout << "All Stage 3 WAL tests accepted!\n";
     return 0;
 }

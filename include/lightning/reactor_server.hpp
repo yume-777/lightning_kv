@@ -15,13 +15,14 @@
 
 namespace lightning {
 
+// 服务端启动配置（传给 ReactorServer 构造函数）
 struct ServerConfig {
-    std::uint16_t port = 6379;
-    std::size_t kv_capacity = 100000;
-    std::string wal_path = "";
-    SyncMode sync_mode = SyncMode::kAlways;
-    std::size_t num_workers = 4;
-    std::size_t num_shards = 64;
+    std::uint16_t port = 6379;             // 监听端口（传 0 由内核自动分配空闲端口，start() 后写回）
+    std::size_t kv_capacity = 100000;      // 总 KV 容量上限（均分给各分片）
+    std::string wal_path = "";             // WAL 文件路径（空字符串表示关闭持久化）
+    SyncMode sync_mode = SyncMode::kAlways;// WAL 刷盘策略（kAlways 强刷盘 / kNone 写页缓存）
+    std::size_t num_workers = 4;           // 子 Reactor 工作线程数（0 自动兜底为 1）
+    std::size_t num_shards = 64;           // 存储并发分片数（1 退化为单全局锁）
 };
 
 class ReactorServer {

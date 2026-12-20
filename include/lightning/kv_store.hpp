@@ -16,9 +16,10 @@ namespace lightning {
 // 内存键值存储引擎：结合双向链表与哈希表实现 O(1) LRU，配合版本化小根堆支持惰性/主动 TTL 过期
 class KvStore {
 public:
+    // 构造容量上限为 cap 的 KV 存储（cap == 0 时不缓存任何键）
     explicit KvStore(std::size_t cap);
 
-    // 写入或覆盖键值对（可选毫秒级 TTL），满容量时按 LRU 淘汰最久未访问键
+    // 写入或覆盖键值对（ttl_ms 为相对毫秒过期时间，std::nullopt 表示永久不过期）；满容量时按 LRU 淘汰最久未访问键
     void set(std::string key,std::string val,std::optional<uint64_t> ttl_ms = std::nullopt);
     // 查询键值并刷新 LRU 热度；不存在或已过期（惰性删除）时返回 nullopt
     std::optional<std::string> get(const std::string& key);

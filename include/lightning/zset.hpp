@@ -33,7 +33,7 @@ public:
     // O(log N) 查询成员 0-based 排名（按 score 升序，同分按 member 字典序）
     std::optional<std::size_t> rank(const std::string& member) const;
 
-    // O(log N + K) 返回 0-based 闭区间 [start, stop] 内的 (member, score)
+    // O(log N + K) 返回非负 0-based 闭区间 [start, stop] 内的 (member, score)（负数下标换算由上层处理）
     std::vector<std::pair<std::string, double>> range(std::size_t start, std::size_t stop) const;
 
     std::size_t size() const;

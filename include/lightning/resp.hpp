@@ -21,9 +21,9 @@ struct ParseResult {
     std::size_t consumed = 0;            // kOk 时本条命令占用的总字节数
 };
 
-// 从可读字节流 data 头部尝试拆出 1 条命令：
+// 从可读字节流 data 头部尝试拆出 1 条命令（返回 ParseResult，args 为命令名及参数切片，如 ["SET", "a", "1"]）：
 // - data 为空返回 kIncomplete
-// - data[0] == '*' 按标准 RESP2 数组协议 (*N\r\n$len\r\n...\r\n) 解析
+// - data[0] == '*' 按标准 RESP2 数组协议 ("*3\r\n$3\r\nSET\r\n$1\r\na\r\n$1\r\n1\r\n") 解析
 // - 其他首字符按纯文本命令行解析（兼容 nc 手敲命令，如 "PING\r\n"、"SET a 1\n"）
 ParseResult parse_command(std::string_view data);
 

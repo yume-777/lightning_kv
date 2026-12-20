@@ -23,7 +23,7 @@ bool parse_non_neg_int(std::string_view sv, std::size_t& out) {
     return true;
 } 
 
-// 解析标准 RESP2 数组命令（*<argc>\r\n$<len>\r\n<body>\r\n...）：
+// 解析标准 RESP2 数组命令（输入如 "*3\r\n$3\r\nSET\r\n$1\r\na\r\n$1\r\n1\r\n"，输出 args = ["SET", "a", "1"]）：
 // 按顺序解析参数个数与各段定长正文，校验参数数与单段上限并以零拷贝视图返回，半包返回 kIncomplete、非法语法返回 kError
 ParseResult parse_resp_array(std::string_view data) {
     auto pos = data.find("\r\n",1);
@@ -53,7 +53,7 @@ ParseResult parse_resp_array(std::string_view data) {
     return {ParseStatus::kOk,std::move(args),pos};
 }
 
-// 解析纯文本命令行（以 \n 或 \r\n 结尾，按空格和制表符切分参数）；
+// 解析纯文本命令行（输入如 "SET a 1\r\n"，按空格/制表符切分，输出 args = ["SET", "a", "1"]）；
 // 完整收到换行符即返回 kOk 及消耗字节数，空行返回空 args 供调用方跳过
 ParseResult parse_inline_command(std::string_view data) {
     auto lf = data.find('\n');

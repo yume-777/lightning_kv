@@ -17,9 +17,11 @@ namespace lightning {
 
 class CommandDispatcher {
 public:
+    // 构造命令分发器：kv_capacity 为总 KV 容量上限，wal 为可选外部日志指针（nullptr 关闭），num_shards 为并发分片数
     explicit CommandDispatcher(std::size_t kv_capacity = 100000, Wal* wal = nullptr,std::size_t num_shards = 64);
 
-    // 执行一条已由 RESP 解析好的命令，将标准 RESP2 响应追加到 out 中
+    // 执行一条已解析好的命令并将 RESP2 响应追加到 out 中
+    // args 格式：args[0] 为命令名（大小写不敏感），args[1..] 为参数，例如 {"SET", "k", "v", "PX", "1000"}
     void dispatch(const std::vector<std::string_view>& args, Buffer& out);
 
     // 启动时从 WAL 回放恢复内存数据（若 wal_ == nullptr 返回 {true, 0, 0}）
@@ -29,7 +31,8 @@ public:
     std::size_t purge_expired();
 
 private:
-    // 将写命令编成 RESP2 追加到 WAL（wal_ == nullptr 或回放期间直接返回 true）
+    // 将写命令编成 RESP2 数组追加到 WAL（wal_ == nullptr 或回放期间直接返回 true）
+    // args 格式：完整写命令参数数组，例如 {"SET", key, val, "PXAT", abs_ms} 或 {"DEL", key}
     bool log_wal(const std::vector<std::string_view>& args);
 
     void handle_ping(const std::vector<std::string_view>& args, Buffer& out);
